@@ -1,0 +1,13 @@
+.{
+    .name = .maximim,
+    .version = "0.0.1",
+    .dependencies = .{
+        .wayland = .{
+            .url = "git+https://codeberg.org/ifreund/zig-wayland.git#d5be93142e5b564037ccecfa084cd6755c850c37",
+            .hash = "wayland-0.6.0-dev-lQa1koD8AQDA1Ez_XdLOqA8QPvwKyxsAanpCIsZEb3OS",
+        },
+    },
+    .minimum_zig_version = "0.15.1",
+    .paths = .{""},
+    .fingerprint = 0xfc1aa85b160cf342,
+}
