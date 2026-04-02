@@ -17,11 +17,15 @@ pub const Handle = struct {
 
 pub fn HandleArray(comptime Item: type, comptime capacity: u16, comptime default: Item) type {
     if (capacity <= 1) {
-        @compileError("HandleArray requires a capacity larger than 1");
+        @compileError("HandleArray: capacity must be larger than 1");
     }
 
     if (!@hasField(Item, "handle")) {
-        @compileError("HandleArray Item must have a handle field");
+        @compileError("HandleArray: " ++ @typeName(Item) ++ " must have a handle field");
+    }
+
+    if (@FieldType(Item, "handle") != Handle) {
+        @compileError("HandleArray: " ++ @typeName(Item) ++ ".handle must be of type " ++ @typeName(Handle));
     }
 
     return struct {
@@ -33,17 +37,14 @@ pub fn HandleArray(comptime Item: type, comptime capacity: u16, comptime default
         fn free_list_init() [capacity]u16 {
             var values: [capacity]u16 = undefined;
 
-            var count = 1;
-
             comptime {
                 // A quota of exactly capacity is not enough, we need one more.
                 // I have no Idea why, don't ask me.
                 @setEvalBranchQuota(capacity + 1);
             }
 
-            for (&values) |*value| {
+            for (&values, 1..) |*value, count| {
                 value.* = count;
-                count += 1;
             }
 
             return values;

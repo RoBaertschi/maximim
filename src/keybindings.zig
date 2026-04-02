@@ -11,8 +11,19 @@ const oom = @import("maximim.zig").oom;
 pub const Action = enum {
     focus_left,
     focus_right,
+    focus_up,
+    focus_down,
+
+    move_up,
+    move_down,
+    move_left,
+    move_right,
+    move_up_to_previous,
+    move_down_to_previous,
+
     spawn_foot,
     close_window,
+    exit_compositor,
 };
 
 const keybinding_count = @typeInfo(Action).@"enum".fields.len;
@@ -25,8 +36,19 @@ const Binding = struct {
 const default_bindings: std.EnumArray(Action, Binding) = .init(.{
     .focus_left = .{ .keysym = .h, .modifiers = .{ .shift = true } },
     .focus_right = .{ .keysym = .l, .modifiers = .{ .shift = true } },
+    .focus_up = .{ .keysym = .k, .modifiers = .{ .shift = true } },
+    .focus_down = .{ .keysym = .j, .modifiers = .{ .shift = true } },
+
+    .move_up = .{ .keysym = .k, .modifiers = .{ .shift = true, .ctrl = true } },
+    .move_down = .{ .keysym = .j, .modifiers = .{ .shift = true, .ctrl = true } },
+    .move_left = .{ .keysym = .h, .modifiers = .{ .shift = true, .ctrl = true } },
+    .move_right = .{ .keysym = .l, .modifiers = .{ .shift = true, .ctrl = true } },
+    .move_up_to_previous = .{ .keysym = .k, .modifiers = .{ .shift = true, .ctrl = true, .mod1 = true } },
+    .move_down_to_previous = .{ .keysym = .j, .modifiers = .{ .shift = true, .ctrl = true, .mod1 = true } },
+
     .spawn_foot = .{ .keysym = .Return, .modifiers = .{ .shift = true } },
     .close_window = .{ .keysym = .q, .modifiers = .{ .shift = true } },
+    .exit_compositor = .{ .keysym = .e, .modifiers = .{ .shift = true, .ctrl = true } },
 });
 
 pub const Keybinding = struct {
