@@ -35,12 +35,44 @@ const Vec2 = struct {
 const LayoutStack = struct {
     node: DLLNode = .{},
     nodes: std.DoublyLinkedList = .{}, // LayoutNode's
-    max_y: i32,
-    width: i32,
+    size: Vec2,
+    output: OutputHandle,
 
     const Self = @This();
 
+    pub fn removed_node(self: *Self, state: *State, node: *LayoutNode) void {
+        const output = state.output_pool.get_ptr_optional(self.output) orelse return;
+
+        const nodes_usize = self.nodes.len();
+        if (nodes_usize > std.math.maxInt(i32)) {
+            std.debug.panic("Exeeded more than {} nodes in a single stack({}), wtf are you doing?!?", .{ std.math.maxInt(i32), nodes_usize });
+        }
+
+        const nodes: i32 = @intCast(nodes_usize);
+        const new_distributed_size: i32 = @divTrunc(node.size.y, nodes);
+        const new_distributed_size_rest: i32 = @mod(node.size.y, nodes);
+
+        var y: i32 = 0;
+        var node_it = self.nodes.first;
+        while (node_it) |layout_node_node| : (node_it = layout_node_node.next) {
+            const layout_node: *LayoutNode = @fieldParentPtr("node", layout_node_node);
+            layout_node.size.y += new_distributed_size;
+
+            if (layout_node_node.next == null and new_distributed_size_rest > 0) {
+                layout_node.size.y += new_distributed_size_rest;
+
+                if (layout_node.size.y + y < output.height) {
+                    layout_node.size.y += output.height - layout_node.size.y + y; // fill out the rest of the output
+                }
+            }
+            y += layout_node.size.y;
+            layout_node.update_size(state);
+        }
+    }
+
     pub fn prepare_for_new_node(self: *Self, state: *State, new_node: *LayoutNode) void {
+        const output = state.output_pool.get_ptr_optional(self.output) orelse return;
+
         const nodes = self.nodes.len();
         const scale_factor: f32 = 1 - (1 / @as(f32, @floatFromInt(nodes + 1)));
         var y: i32 = 0;
@@ -50,16 +82,27 @@ const LayoutStack = struct {
             const layout_node: *LayoutNode = @fieldParentPtr("node", layout_node_node);
             layout_node.size.y = @intFromFloat(@as(f32, @floatFromInt(layout_node.size.y)) * scale_factor);
             y += layout_node.size.y;
+
+            layout_node.update_size(state);
         }
 
-        new_node.size = .{ .y = self.max_y - y, .x = self.width };
-        state.queue_management_op(.{
-            .window_propose_dimensions = .{
-                .window = new_node.window,
-                .height = new_node.size.y,
-                .width = self.width,
-            },
-        });
+        self.size.y = output.height;
+        new_node.size = .{ .y = output.height - y, .x = self.size.x };
+        new_node.update_size(state);
+    }
+
+    pub fn handle_node_dimensions(self: *Self, state: *State, node: *LayoutNode, dimensions: Vec2) void {
+        if (dimensions.y == node.size.y) {
+            return;
+        }
+
+        const output = state.output_pool.get_ptr_optional(self.output) orelse return;
+
+        if (dimensions.y > node.size.y) {
+            const diff = dimensions.y - node.size.y;
+
+            const nodes = self.nodes.len();
+        }
     }
 };
 
@@ -68,6 +111,17 @@ const LayoutNode = struct {
     parent_stack: *LayoutStack,
     window: WindowHandle = .invalid,
     size: Vec2 = .{},
+
+    const Self = @This();
+
+    pub fn update_size(self: *const Self, state: *State) void {
+        state.queue_management_op(.{
+            .window_propose_dimensions = .{
+                .window = self.window,
+                .size = self.size,
+            },
+        });
+    }
 };
 
 const Layout = struct {
@@ -96,26 +150,28 @@ const Layout = struct {
         return node;
     }
 
-    pub fn destroy_node(self: *Self, node: *LayoutNode) void {
+    pub fn destroy_node(self: *Self, state: *State, node: *LayoutNode) void {
         node.parent_stack.nodes.remove(&node.node);
         self.free_layout_nodes.prepend(&node.node);
 
         if (node.parent_stack.nodes.first == null and node.parent_stack.nodes.last == null) {
             self.stacks.remove(&node.parent_stack.node);
             self.free_layout_stacks.prepend(&node.parent_stack.node);
+        } else {
+            node.parent_stack.removed_node(state, node);
         }
 
         node.parent_stack = undefined;
     }
 
-    pub fn create_stack(self: *Self, max_y: i32) *LayoutStack {
+    pub fn create_stack(self: *Self, output: OutputHandle) *LayoutStack {
         if (self.free_layout_stacks.first) |free| {
             self.free_layout_stacks.remove(free);
 
             const stack: *LayoutStack = @fieldParentPtr("node", free);
             stack.* = .{
-                .max_y = max_y,
-                .width = 0,
+                .output = output,
+                .size = .{},
             };
             return stack;
         }
@@ -123,8 +179,8 @@ const Layout = struct {
         const stack = self.arena.allocator()
             .create(LayoutStack) catch |err| oom(err);
         stack.* = .{
-            .max_y = max_y,
-            .width = 0,
+            .output = output,
+            .size = .{},
         };
         return stack;
     }
@@ -147,8 +203,11 @@ fn fatal_scoped(scope: anytype, comptime format: []const u8, args: anytype) nore
 const ManagementOperation = union(enum) {
     window_propose_dimensions: struct {
         window: WindowHandle,
-        width: i32,
-        height: i32,
+        size: Vec2,
+    },
+    window_set_dimensions_bounds: struct {
+        window: WindowHandle,
+        size: Vec2,
     },
     window_close: struct {
         window: WindowHandle,
@@ -283,6 +342,14 @@ pub const State = struct {
             self.queued_management_ops_arena_allocator.allocator(),
             op,
         ) catch |err| oom(err);
+    }
+
+    // The window handle is allowed to be invalid
+    // An invalid window handle clears the focus of all seats
+    fn window_focus(state: *State, window: WindowHandle) void {
+        state.queue_management_op(
+            .{ .seat_focus_window = .{ .window = window, .seat = .invalid } },
+        );
     }
 
     pub fn spawn_child(self: *Self, args: []const []const u8) void {
@@ -441,8 +508,16 @@ fn state_handle_queued_management_ops(state: *State) void {
             .window_propose_dimensions => |propose_dimensions| {
                 if (state.window_pool.get_ptr_optional(propose_dimensions.window)) |window| {
                     window.river_window.proposeDimensions(
-                        propose_dimensions.width,
-                        propose_dimensions.height,
+                        propose_dimensions.size.x,
+                        propose_dimensions.size.y,
+                    );
+                }
+            },
+            .window_set_dimensions_bounds => |set_dimensions_bounds| {
+                if (state.window_pool.get_ptr_optional(set_dimensions_bounds.window)) |window| {
+                    window.river_window.setDimensionBounds(
+                        set_dimensions_bounds.size.x,
+                        set_dimensions_bounds.size.y,
                     );
                 }
             },
@@ -481,7 +556,11 @@ fn state_handle_queued_management_ops(state: *State) void {
             },
             .seat_enable_keybindings => |seat_enable_keybindings| {
                 if (state.seat_pool.get_ptr_optional(seat_enable_keybindings.seat)) |seat| {
-                    seat.bindings = state.keybindings_manager.enable_for_seat(seat.river_seat, state, keybinding_listener);
+                    seat.bindings = state.keybindings_manager.enable_for_seat(
+                        seat.river_seat,
+                        state,
+                        keybinding_listener,
+                    );
                 }
             },
         }
@@ -568,14 +647,11 @@ fn window_manager_listener(
         .session_locked => {},
         .session_unlocked => {},
         .window => |window_event| {
-            var output_height: i32 = 0;
+            std.debug.assert(state.outputs.first != null);
 
-            if (state.outputs.first) |first_output_node| {
-                const output: *Output = @fieldParentPtr("node", first_output_node);
-                output_height = output.height;
-            }
+            const output: *Output = @fieldParentPtr("node", state.outputs.first.?);
 
-            const stack = state.layout.create_stack(output_height);
+            const stack = state.layout.create_stack(output.handle);
 
             const window_handle = state.window_pool.create(.{
                 .river_window = window_event.id,
@@ -596,19 +672,18 @@ fn window_manager_listener(
             );
             window.river_window.setListener(*WindowStateHandle, window_listener, state_handle);
 
-            if (state.outputs.first) |outputNode| {
-                const output: *Output = @fieldParentPtr("node", outputNode);
-                state.queued_management_ops.append(
-                    state.queued_management_ops_arena_allocator.allocator(),
-                    .{
-                        .window_propose_dimensions = .{
-                            .window = window_handle,
-                            .height = output.height,
-                            .width = @divTrunc(output.width, 2),
+            state.queued_management_ops.append(
+                state.queued_management_ops_arena_allocator.allocator(),
+                .{
+                    .window_propose_dimensions = .{
+                        .window = window_handle,
+                        .size = .{
+                            .y = output.height,
+                            .x = @divTrunc(output.width, 2),
                         },
                     },
-                ) catch |err| oom(err);
-            }
+                },
+            ) catch |err| oom(err);
 
             var seat_it = state.seats.first;
             while (seat_it) |seat_node| : (seat_it = seat_node.next) {
@@ -626,14 +701,6 @@ fn window_manager_listener(
             }
         },
     }
-}
-
-// The window handle is allowed to be invalid
-// An invalid window handle clears the focus of all seats
-fn window_focus(state: *State, window: WindowHandle) void {
-    state.queue_management_op(
-        .{ .seat_focus_window = .{ .window = window, .seat = .invalid } },
-    );
 }
 
 fn handle_keybinding(keybinding: *keybindings.Keybinding) void {
@@ -655,7 +722,7 @@ fn handle_keybinding(keybinding: *keybindings.Keybinding) void {
                             "node",
                             previous_layout_node_node,
                         );
-                        window_focus(keybinding.state, previous_layout_node.window);
+                        state.window_focus(previous_layout_node.window);
                     }
                 }
             }
@@ -672,7 +739,7 @@ fn handle_keybinding(keybinding: *keybindings.Keybinding) void {
                             "node",
                             next_layout_node_node,
                         );
-                        window_focus(keybinding.state, next_layout_node.window);
+                        state.window_focus(next_layout_node.window);
                     }
                 }
             }
@@ -681,7 +748,7 @@ fn handle_keybinding(keybinding: *keybindings.Keybinding) void {
             if (state.window_pool.get_ptr_optional(state.focused)) |focused| {
                 if (focused.layout_node.node.prev) |above_node| {
                     const above: *LayoutNode = @fieldParentPtr("node", above_node);
-                    window_focus(keybinding.state, above.window);
+                    state.window_focus(above.window);
                 }
             }
         },
@@ -689,7 +756,7 @@ fn handle_keybinding(keybinding: *keybindings.Keybinding) void {
             if (state.window_pool.get_ptr_optional(state.focused)) |focused| {
                 if (focused.layout_node.node.next) |below_node| {
                     const below: *LayoutNode = @fieldParentPtr("node", below_node);
-                    window_focus(keybinding.state, below.window);
+                    state.window_focus(below.window);
                 }
             }
         },
@@ -739,6 +806,7 @@ fn handle_keybinding(keybinding: *keybindings.Keybinding) void {
                     focused.layout_node.parent_stack.nodes.remove(&focused.layout_node.node);
                     prev_layout_stack.prepare_for_new_node(state, focused.layout_node);
                     prev_layout_stack.nodes.append(&focused.layout_node.node);
+                    focused.layout_node.parent_stack = prev_layout_stack;
                 }
             }
         },
@@ -749,6 +817,7 @@ fn handle_keybinding(keybinding: *keybindings.Keybinding) void {
                     focused.layout_node.parent_stack.nodes.remove(&focused.layout_node.node);
                     prev_layout_stack.prepare_for_new_node(state, focused.layout_node);
                     prev_layout_stack.nodes.prepend(&focused.layout_node.node);
+                    focused.layout_node.parent_stack = prev_layout_stack;
                 }
             }
         },
@@ -797,14 +866,12 @@ fn window_handle_closed(window: *Window, window_state_handle: *WindowStateHandle
         var focused_window = false;
 
         if (prev) |prev_node| {
-            window_focus(
-                window.state,
+            window.state.window_focus(
                 @as(*LayoutNode, @fieldParentPtr("node", prev_node)).window,
             );
             focused_window = true;
         } else if (next) |next_node| {
-            window_focus(
-                window.state,
+            window.state.window_focus(
                 @as(*LayoutNode, @fieldParentPtr("node", next_node)).window,
             );
             focused_window = true;
@@ -812,8 +879,7 @@ fn window_handle_closed(window: *Window, window_state_handle: *WindowStateHandle
             if (window.layout_node.parent_stack.node.prev) |prev_stack_node| {
                 const prev_stack: *LayoutStack = @fieldParentPtr("node", prev_stack_node);
                 if (prev_stack.nodes.first) |prev_node| {
-                    window_focus(
-                        window.state,
+                    window.state.window_focus(
                         @as(*LayoutNode, @fieldParentPtr("node", prev_node)).window,
                     );
                     focused_window = true;
@@ -821,8 +887,7 @@ fn window_handle_closed(window: *Window, window_state_handle: *WindowStateHandle
             } else if (window.layout_node.parent_stack.node.next) |next_stack_node| {
                 const next_stack: *LayoutStack = @fieldParentPtr("node", next_stack_node);
                 if (next_stack.nodes.first) |next_node| {
-                    window_focus(
-                        window.state,
+                    window.state.window_focus(
                         @as(*LayoutNode, @fieldParentPtr("node", next_node)).window,
                     );
                     focused_window = true;
@@ -832,11 +897,11 @@ fn window_handle_closed(window: *Window, window_state_handle: *WindowStateHandle
 
         if (!focused_window) {
             // clear focus on all seats as there are no more windows
-            window_focus(window.state, .invalid);
+            window.state.window_focus(.invalid);
         }
     }
 
-    window.state.layout.destroy_node(window.layout_node);
+    window.state.layout.destroy_node(window.state, window.layout_node);
 
     window.river_window.destroy();
     window.state.window_pool.destroy(window_state_handle.handle);
@@ -858,9 +923,9 @@ fn window_listener(
             window.layout_node.size.x = dimensions.width;
             window.layout_node.size.y = dimensions.height;
 
-            window.layout_node.parent_stack.width = @max(
+            window.layout_node.parent_stack.size.x = @max(
                 window.layout_node.size.x,
-                window.layout_node.parent_stack.width,
+                window.layout_node.parent_stack.size.x,
             );
         },
         else => |ev| log.info("Unhandled window event {}", .{ev}),
